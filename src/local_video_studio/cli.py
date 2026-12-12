@@ -12,7 +12,7 @@ from local_video_studio import __version__
 from local_video_studio.cleanup import clean_project
 from local_video_studio.config import StudioConfig
 from local_video_studio.cover import make_cover
-from local_video_studio.edit_plan import run_build_edit_plan
+from local_video_studio.edit_plan import build_youtube_chapters, run_build_edit_plan
 from local_video_studio.ffmpeg_ops import render_from_edit_plan, run_qc
 from local_video_studio.transcribe import transcribe_video
 
@@ -55,6 +55,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--mode", choices=("16x9", "9x16"), default="16x9", help="Target aspect ratio.")
     p_plan.add_argument("--drop", default="", help="Comma-separated segment indices to remove (retakes/false starts).")
     p_plan.add_argument("--max-gap", type=float, default=None, help="Override word-level silence gap threshold (seconds).")
+    p_plan.add_argument("--flag-fillers", action="store_true", help="Print detailed timestamps for flagged filler words.")
+
+    # chapters
+    p_ch = sub.add_parser("chapters", help="Map raw segment markers to post-cut YouTube MM:SS chapters.txt.")
+    p_ch.add_argument("--slug", required=True, help="Project slug.")
+    p_ch.add_argument(
+        "--markers",
+        required=True,
+        help="Comma-separated `raw_seg:Title` pairs (e.g. '0:Intro,12:Live Demo,28:Wrap').",
+    )
+    p_ch.add_argument("--output", type=Path, default=None, help="Optional output path (defaults to deliverables/<slug>/chapters.txt).")
 
     # render
     p_ren = sub.add_parser("render", help="Render cut video with auto HLG tone-map, ASS captions, and linear LUFS boost.")
@@ -63,6 +74,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren.add_argument("--no-captions", action="store_true", help="Render without burning in ASS captions.")
     p_ren.add_argument("--encoder", choices=("auto", "nvenc", "x264"), default="auto", help="H.264 encoder.")
     p_ren.add_argument("--speed", type=float, default=1.0, help="Playback tempo multiplier (e.g. 1.06 for Shorts).")
+    p_ren.add_argument(
+        "--punch-ins",
+        default="",
+        help="Optional comma-separated emphasis punch-in windows in output seconds (e.g. '15.0-18.5,42.0-46.0').",
+    )
 
     # qc
     p_qc = sub.add_parser("qc", help="Run automated QC gate (A/V sync, freezedetect, LUFS, 5x4 contact sheet).")
@@ -144,8 +160,37 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"{plan['raw_duration']:.2f}s -> {plan['out_duration']:.2f}s "
                 f"({plan['num_clips']} clips, {plan['total_frames']} frames)"
             )
+            fillers = plan.get("filler_flags") or []
+            print(f"Fillers  -> {len(fillers)} flagged")
+            if args.flag_fillers and fillers:
+                for fl in fillers:
+                    print(f"  - [{fl['out_start']:6.2f}s] (seg {fl['raw_seg']}): '{fl['filler']}'")
             print(f"Plan     -> {plan_path}")
             print(f"Captions -> {ass_path}")
+            return 0
+
+        if args.command == "chapters":
+            plan_path = config.work_dir / args.slug / "edit_plan.json"
+            if not plan_path.is_file():
+                raise FileNotFoundError(f"Missing edit plan: {plan_path}. Run `video-studio plan` first.")
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            specs: list[tuple[int, str]] = []
+            for part in args.markers.split(","):
+                cleaned = part.strip()
+                if not cleaned:
+                    continue
+                if ":" not in cleaned:
+                    raise ValueError(f"Invalid chapter marker '{cleaned}' (expected 'seg_index:Label').")
+                seg_s, lbl = cleaned.split(":", 1)
+                specs.append((int(seg_s.strip()), lbl.strip()))
+            if not specs:
+                raise ValueError("Provide at least one `seg_index:Label` chapter marker.")
+            ch_text = build_youtube_chapters(plan, specs)
+            out_path = args.output or (config.deliverables_dir / args.slug / "chapters.txt")
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(ch_text, encoding="utf-8")
+            print(ch_text.rstrip())
+            print(f"Saved chapters -> {out_path}")
             return 0
 
         if args.command == "render":
@@ -155,6 +200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 burn_captions=not args.no_captions,
                 encoder=args.encoder,
                 speed=args.speed,
+                punch_ins=args.punch_ins,
                 config=config,
             )
             print(f"Rendered -> {out_mp4}")

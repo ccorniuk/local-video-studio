@@ -11,7 +11,9 @@ from pathlib import Path
 
 from local_video_studio.config import StudioConfig
 from local_video_studio.edit_plan import (
+    build_youtube_chapters,
     create_edit_plan,
+    detect_filler_words,
     find_safe_head_cut,
     find_safe_tail_cut,
     fmt_ass_time,
@@ -129,6 +131,32 @@ class TestEditPlan(unittest.TestCase):
         self.assertEqual(fmt_ass_time(0.0), "0:00:00.00")
         self.assertEqual(fmt_ass_time(59.999), "0:01:00.00")
         self.assertEqual(fmt_ass_time(3661.25), "1:01:01.25")
+
+    def test_filler_word_detection_and_post_cut_youtube_chapters(self) -> None:
+        clips = [
+            {
+                "words": [
+                    {"word": "Um,", "start": 0.1, "end": 0.3, "raw_seg": 0},
+                    {"word": "you", "start": 0.4, "end": 0.5, "raw_seg": 0},
+                    {"word": "know,", "start": 0.5, "end": 0.8, "raw_seg": 0},
+                    {"word": "it", "start": 0.9, "end": 1.0, "raw_seg": 0},
+                    {"word": "works.", "start": 1.0, "end": 1.3, "raw_seg": 0},
+                ]
+            }
+        ]
+        flags = detect_filler_words(clips, ["um", "you know"])
+        self.assertEqual([f["filler"] for f in flags], ["um", "you know"])
+
+        plan = {
+            "seg_time_map": {
+                "0": {"start": 0.06, "end": 12.0},
+                "5": {"start": 65.4, "end": 90.0},
+                "12": {"start": 140.0, "end": 180.0},
+            }
+        }
+        # Segment 4 was dropped; chapter marker on 4 snaps cleanly to kept segment 5 (01:05)
+        chapters = build_youtube_chapters(plan, [(0, "Intro"), (4, "Live Demo"), (12, "Wrap")])
+        self.assertEqual(chapters.splitlines(), ["00:00 Intro", "01:05 Live Demo", "02:20 Wrap"])
 
 
 if __name__ == "__main__":

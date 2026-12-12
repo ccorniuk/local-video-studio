@@ -43,6 +43,8 @@
     "min_head_lead": 0.12,
     "max_head_lead": 0.22,
     "first_clip_lead": 0.06,
-    "rms_window_ms": 20
+    "rms_window_ms": 20,
+    "punch_in_scale": 1.08,
+    "filler_words": ["um", "uh", "uhm", "erm", "hmm", "you know", "kind of", "sort of", "basically"]
   }
 }

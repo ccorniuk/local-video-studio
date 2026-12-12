@@ -66,11 +66,14 @@ This writes a `studio.json` file where you control:
 # 1. Transcribe raw footage locally (CUDA GPU auto-detected, CPU fallback)
 video-studio transcribe --input raw_clip.mov --slug launch-demo
 
-# 2. Review work/launch-demo/transcript_readable.txt, then build edit plan + ASS captions
-video-studio plan --slug launch-demo --mode 16x9 --drop "2,3,11"
+# 2. Review work/launch-demo/transcript_readable.txt, then build edit plan + ASS captions (with filler flags)
+video-studio plan --slug launch-demo --mode 16x9 --drop "2,3,11" --flag-fillers
 
-# 3. Render (auto HLG tone-map, NVENC/x264, captions, linear -14 LUFS boost if quiet)
-video-studio render --slug launch-demo --mode 16x9
+# 3. Export exact post-cut YouTube chapter timestamps from raw segment indices
+video-studio chapters --slug launch-demo --markers "0:Intro,12:Live Demo,28:Wrap"
+
+# 4. Render (auto HLG tone-map, NVENC/x264, captions, optional 108% punch-ins, linear -14 LUFS boost if quiet)
+video-studio render --slug launch-demo --mode 16x9 --punch-ins "15.0-18.5,42.0-46.0"
 
 # 4. Run technical QC gate + generate 5x4 contact sheet
 video-studio qc --input deliverables/launch-demo/launch-demo_16x9.mp4

@@ -282,6 +282,77 @@ def build_ass_subtitles(
     return "\n".join(lines) + "\n"
 
 
+def detect_filler_words(
+    clips: list[dict[str, Any]],
+    filler_words: list[str],
+) -> list[dict[str, Any]]:
+    """Flag spoken filler words/bigrams in the post-cut timeline without blind auto-deletion."""
+    single_fillers = {f.lower() for f in filler_words if " " not in f}
+    bigram_fillers = {f.lower() for f in filler_words if " " in f}
+    all_words = [w for c in clips for w in c["words"]]
+
+    flags: list[dict[str, Any]] = []
+    i = 0
+    while i < len(all_words):
+        w1 = re.sub(r"[^\w']", "", all_words[i]["word"]).lower()
+        if i + 1 < len(all_words):
+            w2 = re.sub(r"[^\w']", "", all_words[i + 1]["word"]).lower()
+            pair = f"{w1} {w2}"
+            if pair in bigram_fillers:
+                flags.append(
+                    {
+                        "filler": pair,
+                        "out_start": all_words[i]["start"],
+                        "raw_seg": all_words[i]["raw_seg"],
+                    }
+                )
+                i += 2
+                continue
+        if w1 in single_fillers:
+            flags.append(
+                {
+                    "filler": w1,
+                    "out_start": all_words[i]["start"],
+                    "raw_seg": all_words[i]["raw_seg"],
+                }
+            )
+        i += 1
+    return flags
+
+
+def fmt_youtube_timestamp(sec: float) -> str:
+    """Format seconds as YouTube chapter timestamp (`MM:SS` or `H:MM:SS`)."""
+    whole = max(0, int(round(sec)))
+    h = whole // 3600
+    m = (whole % 3600) // 60
+    s = whole % 60
+    if h > 0:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def build_youtube_chapters(
+    edit_plan: dict[str, Any],
+    chapter_specs: list[tuple[int, str]],
+) -> str:
+    """Map raw Whisper segment indices (`[(0, 'Intro'), (12, 'Demo')]`) to post-cut YouTube timestamps."""
+    seg_map: dict[str, dict[str, float]] = edit_plan.get("seg_time_map") or {}
+    sorted_seg_ids = sorted(int(k) for k in seg_map)
+    if not sorted_seg_ids:
+        raise ValueError("edit_plan.json has an empty seg_time_map.")
+
+    lines: list[str] = []
+    for idx, (raw_seg, label) in enumerate(chapter_specs):
+        # If the exact raw segment was dropped, snap forward to the next kept segment
+        target_seg = raw_seg
+        if str(target_seg) not in seg_map:
+            candidates = [s for s in sorted_seg_ids if s >= raw_seg]
+            target_seg = candidates[0] if candidates else sorted_seg_ids[-1]
+        ts_sec = 0.0 if idx == 0 else float(seg_map[str(target_seg)]["start"])
+        lines.append(f"{fmt_youtube_timestamp(ts_sec)} {label.strip()}")
+    return "\n".join(lines) + "\n"
+
+
 def create_edit_plan(
     transcript_data: dict[str, Any],
     rms: list[float],
@@ -401,6 +472,8 @@ def create_edit_plan(
             else:
                 seg_map[si]["end"] = max(seg_map[si]["end"], w["end"])
 
+    filler_flags = detect_filler_words(clips, ed.filler_words)
+
     plan = {
         "input": transcript_data.get("input", ""),
         "mode": mode,
@@ -411,6 +484,7 @@ def create_edit_plan(
         "total_frames": cursor,
         "num_clips": len(clips),
         "dropped_segs": sorted(drop_set),
+        "filler_flags": filler_flags,
         "seg_time_map": seg_map,
         "clips": clips,
     }

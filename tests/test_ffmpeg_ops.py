@@ -14,6 +14,7 @@ from local_video_studio.ffmpeg_ops import (
     build_linear_loudnorm_filter,
     build_render_filter_complex,
     build_select_expressions,
+    parse_punch_in_windows,
 )
 
 
@@ -60,6 +61,20 @@ class TestFFmpegOpsAndCoverHTML(unittest.TestCase):
         self.assertIn("scale=1080:1920", fc)
         self.assertIn("atempo=1.0600", fc)
         self.assertIn("linear=true", fc)
+
+    def test_punch_in_windows_and_108_zoom_filter(self) -> None:
+        windows = parse_punch_in_windows("12.5-16.0, 40.0-44.2")
+        self.assertEqual(windows, [(12.5, 16.0), (40.0, 44.2)])
+        fc = build_render_filter_complex(
+            [{"fs": 0, "fe": 300}],
+            mode="16x9",
+            fps=30,
+            punch_in_windows=windows,
+            punch_in_scale=1.08,
+        )
+        self.assertIn("scale=2074:1166,crop=1920:1080", fc)
+        self.assertIn("between(t,12.500,16.000)", fc)
+        self.assertIn("between(t,40.000,44.200)", fc)
 
     def test_render_cover_html_applies_theme_and_escapes_text(self) -> None:
         theme = BrandTheme(accent_glow="#10B981", text_primary="#FAFAFA")

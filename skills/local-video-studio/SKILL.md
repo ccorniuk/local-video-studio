@@ -34,15 +34,15 @@ Edit raw talking-head recordings into platform-ready 16:9 and 9:16 exports local
    ```
    Read `work/my-video/transcript_readable.txt` completely to identify retakes, coughs, and false starts to drop.
 
-3. **Build clip-proof edit plan and ASS captions:**
+3. **Build clip-proof edit plan, filler flags, and ASS captions:**
    ```bash
-   video-studio plan --slug my-video --mode 16x9 --drop "2,3,14"
+   video-studio plan --slug my-video --mode 16x9 --drop "2,3,14" --flag-fillers
    ```
-   Use `--mode 9x16` for vertical Shorts/TikTok (`max_gap` defaults to `1.35s` for 16:9 and `0.45s` for 9:16).
+   Use `--mode 9x16` for vertical Shorts/TikTok (`max_gap` defaults to `1.35s` for 16:9 and `0.45s` for 9:16). Optionally export exact post-cut YouTube chapters with `video-studio chapters --slug my-video --markers "0:Intro,12:Demo"`.
 
-4. **Render video (auto HLG HDR tone-map, NVENC/x264, captions, linear LUFS):**
+4. **Render video (auto HLG HDR tone-map, NVENC/x264, optional 108% punch-ins, captions, linear LUFS):**
    ```bash
-   video-studio render --slug my-video --mode 16x9
+   video-studio render --slug my-video --mode 16x9 --punch-ins "15.0-18.5"
    ```
 
 5. **Run mandatory technical QC gate:**

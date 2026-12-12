@@ -80,6 +80,12 @@ class EditSettings:
     max_head_lead: float = 0.22
     first_clip_lead: float = 0.06
     rms_window_ms: int = 20
+    punch_in_scale: float = 1.08
+    filler_words: list[str] = field(
+        default_factory=lambda: [
+            "um", "uh", "uhm", "erm", "hmm", "you know", "kind of", "sort of", "basically",
+        ]
+    )
 
 
 @dataclass
@@ -194,10 +200,14 @@ class StudioConfig:
                     setattr(self.edit, key, edit_raw[key])
             for key in (
                 "max_gap_16x9", "max_gap_9x16", "min_tail_pad", "max_tail_pad",
-                "min_head_lead", "max_head_lead", "first_clip_lead",
+                "min_head_lead", "max_head_lead", "first_clip_lead", "punch_in_scale",
             ):
                 if isinstance(edit_raw.get(key), (int, float)):
                     setattr(self.edit, key, float(edit_raw[key]))
+            if isinstance(edit_raw.get("filler_words"), list):
+                self.edit.filler_words = [
+                    str(w).strip().lower() for w in edit_raw["filler_words"] if str(w).strip()
+                ]
 
     def to_template_dict(self) -> dict[str, Any]:
         """Serialize a clean starter `studio.json` template."""
@@ -243,6 +253,8 @@ class StudioConfig:
                 "max_head_lead": self.edit.max_head_lead,
                 "first_clip_lead": self.edit.first_clip_lead,
                 "rms_window_ms": self.edit.rms_window_ms,
+                "punch_in_scale": self.edit.punch_in_scale,
+                "filler_words": list(self.edit.filler_words),
             },
         }
 

@@ -250,6 +250,45 @@ def generate_contact_sheet(video_path: Path, out_image: Path, *, cols: int = 5, 
     return out_image
 
 
+def parse_punch_in_windows(spec: str) -> list[tuple[float, float]]:
+    """Parse comma-separated `start-end` punch-in beat windows (e.g. '12.5-16.0,40.0-44.2')."""
+    windows: list[tuple[float, float]] = []
+    for part in spec.split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        if "-" not in cleaned:
+            raise ValueError(f"Invalid punch-in window '{cleaned}' (expected 'start-end', e.g. '12.5-16.0').")
+        a_str, b_str = cleaned.split("-", 1)
+        start_s, end_s = float(a_str.strip()), float(b_str.strip())
+        if end_s <= start_s or start_s < 0:
+            raise ValueError(f"Invalid punch-in window '{cleaned}': end must be greater than start >= 0.")
+        windows.append((start_s, end_s))
+    return windows
+
+
+def build_punch_in_filter(
+    windows: list[tuple[float, float]],
+    *,
+    width: int,
+    height: int,
+    scale: float = 1.08,
+) -> str:
+    """Build deterministic FFmpeg 108% center crop-zoom filter expression for emphasis beats."""
+    if not windows or scale <= 1.0:
+        return ""
+    cond_terms = [f"between(t,{s:.3f},{e:.3f})" for s, e in windows]
+    cond = build_balanced_sum_expr(cond_terms)
+    zoom_w = int(round(width * scale))
+    zoom_h = int(round(height * scale))
+    # Crop-zoomed branch overlaid conditionally only during active emphasis windows
+    return (
+        f"split[vbase][vzoom_in];"
+        f"[vzoom_in]scale={zoom_w}:{zoom_h},crop={width}:{height}[vzoom];"
+        f"[vbase][vzoom]overlay=0:0:enable='{cond}'"
+    )
+
+
 def build_render_filter_complex(
     clips: list[dict[str, Any]],
     *,
@@ -259,29 +298,44 @@ def build_render_filter_complex(
     ass_path: Path | None = None,
     loudnorm_filter: str | None = None,
     speed: float = 1.0,
+    punch_in_windows: list[tuple[float, float]] | None = None,
+    punch_in_scale: float = 1.08,
 ) -> str:
     """Construct the complete deterministic FFmpeg filter_complex graph."""
     v_sel, a_sel = build_select_expressions(clips, fps=fps)
     target_w, target_h = (1920, 1080) if mode == "16x9" else (1080, 1920)
 
-    v_steps = [
+    v_pre = [
         f"fps={fps}",
         f"select='{v_sel}'",
         "setpts=N/FRAME_RATE/TB",
     ]
     if is_hlg_hdr:
-        v_steps.append(HLG_TONEMAP_FILTER)
+        v_pre.append(HLG_TONEMAP_FILTER)
 
     # Full-frame cover scale + center crop (keeps camera 100% live, zero sidebars)
-    v_steps.append(
+    v_pre.append(
         f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase,"
         f"crop={target_w}:{target_h}"
     )
     if speed != 1.0:
-        v_steps.append(f"setpts=PTS/{speed:.4f}")
+        v_pre.append(f"setpts=PTS/{speed:.4f}")
+
+    v_post: list[str] = []
     if ass_path is not None:
-        v_steps.append(f"ass='{escape_ffmpeg_filter_path(ass_path)}'")
-    v_steps.append("format=yuv420p")
+        v_post.append(f"ass='{escape_ffmpeg_filter_path(ass_path)}'")
+    v_post.append("format=yuv420p")
+
+    if punch_in_windows:
+        punch_graph = build_punch_in_filter(
+            punch_in_windows,
+            width=target_w,
+            height=target_h,
+            scale=punch_in_scale,
+        )
+        v_chain = f"[0:v]{','.join(v_pre)},{punch_graph},{','.join(v_post)}[vout]"
+    else:
+        v_chain = f"[0:v]{','.join(v_pre + v_post)}[vout]"
 
     a_steps = [
         f"aselect='{a_sel}'",
@@ -292,7 +346,7 @@ def build_render_filter_complex(
     if loudnorm_filter:
         a_steps.append(loudnorm_filter)
 
-    return f"[0:v]{','.join(v_steps)}[vout];[0:a]{','.join(a_steps)}[aout]"
+    return f"{v_chain};[0:a]{','.join(a_steps)}[aout]"
 
 
 def render_from_edit_plan(
@@ -302,6 +356,7 @@ def render_from_edit_plan(
     burn_captions: bool = True,
     encoder: str = "auto",
     speed: float = 1.0,
+    punch_ins: str = "",
     config: StudioConfig,
 ) -> Path:
     """Execute deterministic cut, HDR tone-map, captions, and optional linear LUFS boost."""
@@ -327,6 +382,8 @@ def render_from_edit_plan(
     if loudness is not None and loudness.input_i < config.audio.trigger_below_lufs:
         loudnorm_filter = build_linear_loudnorm_filter(loudness, config.audio)
 
+    punch_windows = parse_punch_in_windows(punch_ins) if punch_ins.strip() else None
+
     fc_text = build_render_filter_complex(
         plan["clips"],
         mode=mode,
@@ -335,6 +392,8 @@ def render_from_edit_plan(
         ass_path=ass_path,
         loudnorm_filter=loudnorm_filter,
         speed=speed,
+        punch_in_windows=punch_windows,
+        punch_in_scale=config.edit.punch_in_scale,
     )
     fc_file = work / f"filter_complex_{mode}.txt"
     fc_file.write_text(fc_text, encoding="utf-8")
