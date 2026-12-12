@@ -1,0 +1,48 @@
+{
+  "work_dir": "./work",
+  "deliverables_dir": "./deliverables",
+  "fonts_dir": "./assets/fonts",
+  "chrome_path": "",
+  "whisper_model": "medium",
+  "whisper_device": "auto",
+  "language": "en",
+  "vocabulary_replacements": {
+    "anti-?gravity": "Antigravity"
+  },
+  "two_word_merges": {
+    "chat gpt": "ChatGPT"
+  },
+  "theme": {
+    "name": "Cobalt Studio",
+    "bg_dark": "#121318",
+    "bg_deep": "#0C0D12",
+    "text_primary": "#F4F2EC",
+    "accent_primary": "#1D4ED8",
+    "accent_glow": "#3B82F6",
+    "accent_light": "#93C5FD",
+    "muted": "#9CA3AF",
+    "cover_font": "Anton",
+    "body_font": "Inter",
+    "mono_font": "Cascadia Code",
+    "caption_font": "Barlow Condensed ExtraBold",
+    "cover_font_file": "Anton-Regular.ttf",
+    "body_font_file": "Inter-Variable.ttf"
+  },
+  "audio": {
+    "target_lufs": -14.0,
+    "trigger_below_lufs": -17.0,
+    "true_peak_db": -1.5,
+    "aac_bitrate": "320k"
+  },
+  "edit": {
+    "fps": 30,
+    "max_gap_16x9": 1.35,
+    "max_gap_9x16": 0.45,
+    "min_tail_pad": 0.28,
+    "max_tail_pad": 0.55,
+    "min_head_lead": 0.12,
+    "max_head_lead": 0.22,
+    "first_clip_lead": 0.06,
+    "rms_window_ms": 20
+  }
+}

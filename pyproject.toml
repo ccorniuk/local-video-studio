@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "local-video-studio"
+version = "0.1.0"
+description = "Deterministic local video editing, RMS-valley silence cutting, HLG HDR tone-mapping, ASS captions, QC gating, and Chromium HTML/SVG thumbnail pipeline."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Cameron Corniuk" }]
+requires-python = ">=3.10"
+keywords = [
+  "video-editing",
+  "ffmpeg",
+  "whisper",
+  "captions",
+  "thumbnails",
+  "youtube",
+  "tiktok",
+  "ai-agents",
+  "cli",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Multimedia :: Video",
+]
+dependencies = []
+
+[project.optional-dependencies]
+transcribe = ["faster-whisper>=1.0.0", "numpy>=1.24.0"]
+covers = ["rembg>=2.0.50", "playwright>=1.45.0", "pillow>=10.0.0", "opencv-python>=4.9.0", "numpy>=1.24.0"]
+all = [
+  "faster-whisper>=1.0.0",
+  "rembg>=2.0.50",
+  "playwright>=1.45.0",
+  "pillow>=10.0.0",
+  "opencv-python>=4.9.0",
+  "numpy>=1.24.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/ccorniuk/local-video-studio"
+Repository = "https://github.com/ccorniuk/local-video-studio"
+Issues = "https://github.com/ccorniuk/local-video-studio/issues"
+
+[project.scripts]
+video-studio = "local_video_studio.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

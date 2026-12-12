@@ -1,0 +1,81 @@
+"""Post-approval cleanup utility: clears temporary working scratch while preserving final deliverables."""
+
+from __future__ import annotations
+
+import os
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from local_video_studio.config import StudioConfig
+
+
+@dataclass
+class CleanupSummary:
+    """Result of a cleanup run."""
+
+    target: Path
+    removed: bool
+    dry_run: bool
+    freed_mb: float
+    preserved_deliverables: list[tuple[str, float]] = field(default_factory=list)
+
+
+def dir_size_mb(path: Path) -> float:
+    """Calculate total recursive size of a directory in megabytes."""
+    if not path.exists():
+        return 0.0
+    total = 0
+    for root, _, files in os.walk(path):
+        for fname in files:
+            try:
+                total += os.path.getsize(os.path.join(root, fname))
+            except OSError:
+                pass
+    return total / (1024 * 1024)
+
+
+def clean_project(
+    *,
+    slug: str | None = None,
+    all_scratch: bool = False,
+    dry_run: bool = False,
+    config: StudioConfig,
+) -> CleanupSummary:
+    """Delete temporary scratch files for one slug or all scratch projects."""
+    if all_scratch:
+        target = config.work_dir
+        mb = dir_size_mb(target)
+        removed = False
+        if target.exists():
+            if not dry_run:
+                shutil.rmtree(target, ignore_errors=True)
+                target.mkdir(parents=True, exist_ok=True)
+            removed = True
+        return CleanupSummary(target=target, removed=removed, dry_run=dry_run, freed_mb=round(mb, 2))
+
+    if not slug:
+        raise ValueError("Provide a project `--slug` or pass `--all-scratch`.")
+
+    work = config.work_dir / slug
+    mb = dir_size_mb(work)
+    removed = False
+    if work.exists():
+        if not dry_run:
+            shutil.rmtree(work, ignore_errors=True)
+        removed = True
+
+    preserved: list[tuple[str, float]] = []
+    deliv = config.deliverables_dir / slug
+    if deliv.is_dir():
+        for entry in sorted(deliv.iterdir()):
+            if entry.is_file():
+                preserved.append((entry.name, round(entry.stat().st_size / (1024 * 1024), 2)))
+
+    return CleanupSummary(
+        target=work,
+        removed=removed,
+        dry_run=dry_run,
+        freed_mb=round(mb, 2),
+        preserved_deliverables=preserved,
+    )
