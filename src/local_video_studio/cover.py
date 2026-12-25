@@ -5,8 +5,6 @@ from __future__ import annotations
 import base64
 import html as html_lib
 import io
-import os
-import sys
 from pathlib import Path
 
 from local_video_studio.config import (
@@ -14,19 +12,13 @@ from local_video_studio.config import (
     StudioConfig,
     detect_chrome_executable,
     hex_to_rgb_tuple,
+    register_windows_nvidia_dlls,
+    resolve_slug_dir,
 )
 
 
 def _register_windows_nvidia_dlls() -> None:
-    if sys.platform != "win32" or not hasattr(os, "add_dll_directory"):
-        return
-    venv_site = Path(sys.executable).resolve().parent.parent / "Lib" / "site-packages" / "nvidia"
-    if not venv_site.is_dir():
-        return
-    for root, _, files in os.walk(venv_site):
-        if any(f.lower().endswith(".dll") for f in files):
-            os.add_dll_directory(root)
-            os.environ["PATH"] = root + os.pathsep + os.environ.get("PATH", "")
+    register_windows_nvidia_dlls()
 
 
 def _font_face_css(font_family: str, font_path: Path, weight: str = "400") -> str:
@@ -247,7 +239,12 @@ def make_cover(
             "Cover rendering requires optional extras. Install with: pip install 'local-video-studio[covers]'"
         ) from exc
 
-    out_dir = config.deliverables_dir / slug
+    if bg_path is not None and not bg_path.is_file():
+        raise FileNotFoundError(f"Background image not found: {bg_path}")
+    if prop_html_path is not None and not prop_html_path.is_file():
+        raise FileNotFoundError(f"Prop HTML file not found: {prop_html_path}")
+
+    out_dir = resolve_slug_dir(config.deliverables_dir, slug)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{slug}_Cover_{fmt}.jpg"
 
@@ -256,11 +253,7 @@ def make_cover(
         if skip_cutout
         else build_dual_mask_cutout_uri(hero_path, feather_left=(fmt == "16x9"))
     )
-    prop_snippet = (
-        prop_html_path.read_text(encoding="utf-8")
-        if prop_html_path is not None and prop_html_path.is_file()
-        else ""
-    )
+    prop_snippet = prop_html_path.read_text(encoding="utf-8") if prop_html_path is not None else ""
 
     markup, vw, vh = render_cover_html(
         fmt=fmt,

@@ -3,14 +3,67 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
+import site
+import sys
+import sysconfig
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 _HEX_COLOR_RE = re.compile(r"^#?([0-9A-Fa-f]{6})$")
+_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def validate_slug(slug: str) -> str:
+    """Validate a project slug to prevent path traversal or invalid directory names."""
+    if not isinstance(slug, str) or not _SLUG_RE.match(slug):
+        raise ValueError(
+            f"Invalid project slug {slug!r}. Must match {_SLUG_RE.pattern} "
+            "(1-64 chars, alphanumeric start, letters/digits/_/- only)."
+        )
+    return slug
+
+
+def resolve_slug_dir(base_dir: Path, slug: str) -> Path:
+    """Validate `slug` and resolve `base_dir / slug`, asserting strict containment."""
+    safe_slug = validate_slug(slug)
+    base_resolved = base_dir.resolve()
+    target = (base_resolved / safe_slug).resolve()
+    if target == base_resolved or not target.is_relative_to(base_resolved):
+        raise ValueError(f"Slug {slug!r} escapes base directory {base_resolved}.")
+    return target
+
+
+def register_windows_nvidia_dlls() -> None:
+    """Ensure pip-installed NVIDIA CUDA DLLs are discoverable on Windows."""
+    if sys.platform != "win32" or not hasattr(os, "add_dll_directory"):
+        return
+    candidates: list[Path] = []
+    try:
+        candidates.extend(Path(p) for p in site.getsitepackages())
+    except (AttributeError, OSError):
+        pass
+    purelib = sysconfig.get_path("purelib")
+    if purelib:
+        candidates.append(Path(purelib))
+    seen: set[Path] = set()
+    for site_dir in candidates:
+        nvidia_dir = (site_dir / "nvidia").resolve()
+        if nvidia_dir in seen or not nvidia_dir.is_dir():
+            continue
+        seen.add(nvidia_dir)
+        for root, _, files in os.walk(nvidia_dir):
+            if any(f.lower().endswith(".dll") for f in files):
+                os.add_dll_directory(root)
+                os.environ["PATH"] = root + os.pathsep + os.environ.get("PATH", "")
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
 def normalize_hex(color: str, fallback: str = "#FFFFFF") -> str:
@@ -118,13 +171,16 @@ class StudioConfig:
         """Load studio configuration from explicit path or auto-discovered `studio.json`."""
         cfg = cls()
         candidate = config_path
-        if candidate is None:
+        if candidate is not None:
+            if not candidate.is_file():
+                raise FileNotFoundError(f"Config file not found: {candidate}")
+        else:
             base = search_dir or Path.cwd()
             default_cfg = base / "studio.json"
             if default_cfg.is_file():
                 candidate = default_cfg
 
-        if candidate is not None and candidate.is_file():
+        if candidate is not None:
             try:
                 raw = json.loads(candidate.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:
@@ -177,33 +233,49 @@ class StudioConfig:
 
         theme_raw = data.get("theme")
         if isinstance(theme_raw, dict):
+            color_keys = {
+                "bg_dark", "bg_deep", "text_primary", "accent_primary",
+                "accent_glow", "accent_light", "muted",
+            }
             for key in (
                 "name", "bg_dark", "bg_deep", "text_primary", "accent_primary",
                 "accent_glow", "accent_light", "muted", "cover_font", "body_font",
                 "mono_font", "caption_font", "cover_font_file", "body_font_file",
             ):
                 if isinstance(theme_raw.get(key), str):
-                    setattr(self.theme, key, theme_raw[key].strip())
+                    val = theme_raw[key].strip()
+                    if key in color_keys:
+                        val = normalize_hex(val, fallback=getattr(self.theme, key))
+                    setattr(self.theme, key, val)
 
         audio_raw = data.get("audio")
         if isinstance(audio_raw, dict):
             for key in ("target_lufs", "trigger_below_lufs", "true_peak_db"):
-                if isinstance(audio_raw.get(key), (int, float)):
-                    setattr(self.audio, key, float(audio_raw[key]))
+                if key in audio_raw:
+                    val = audio_raw[key]
+                    if not _is_finite_number(val):
+                        raise ValueError(f"Config audio.{key} must be a finite number (got {val!r}).")
+                    setattr(self.audio, key, float(val))
             if isinstance(audio_raw.get("aac_bitrate"), str):
                 self.audio.aac_bitrate = audio_raw["aac_bitrate"].strip()
 
         edit_raw = data.get("edit")
         if isinstance(edit_raw, dict):
             for key in ("fps", "rms_window_ms"):
-                if isinstance(edit_raw.get(key), int) and not isinstance(edit_raw.get(key), bool):
-                    setattr(self.edit, key, edit_raw[key])
+                if key in edit_raw:
+                    val = edit_raw[key]
+                    if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
+                        raise ValueError(f"Config edit.{key} must be a positive integer (got {val!r}).")
+                    setattr(self.edit, key, val)
             for key in (
                 "max_gap_16x9", "max_gap_9x16", "min_tail_pad", "max_tail_pad",
                 "min_head_lead", "max_head_lead", "first_clip_lead", "punch_in_scale",
             ):
-                if isinstance(edit_raw.get(key), (int, float)):
-                    setattr(self.edit, key, float(edit_raw[key]))
+                if key in edit_raw:
+                    val = edit_raw[key]
+                    if not _is_finite_number(val):
+                        raise ValueError(f"Config edit.{key} must be a finite number (got {val!r}).")
+                    setattr(self.edit, key, float(val))
             if isinstance(edit_raw.get("filler_words"), list):
                 self.edit.filler_words = [
                     str(w).strip().lower() for w in edit_raw["filler_words"] if str(w).strip()

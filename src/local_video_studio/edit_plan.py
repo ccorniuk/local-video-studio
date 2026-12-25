@@ -10,7 +10,69 @@ import wave
 from pathlib import Path
 from typing import Any
 
-from local_video_studio.config import BrandTheme, EditSettings, StudioConfig, hex_to_ass_color
+from local_video_studio.config import (
+    BrandTheme,
+    EditSettings,
+    StudioConfig,
+    hex_to_ass_color,
+    resolve_slug_dir,
+)
+
+
+def _estimate_noise_floor(rms: list[float]) -> float:
+    """Estimate a conservative clip noise floor (10th percentile of RMS bins)."""
+    if not rms:
+        return 0.0
+    ordered = sorted(rms)
+    idx = max(0, int(len(ordered) * 0.10))
+    return ordered[idx]
+
+
+def _refine_word_onset(
+    t_start: float,
+    t_end: float,
+    rms: list[float],
+    bin_sec: float,
+    noise_floor: float = 0.0,
+) -> float:
+    """Advance Whisper's word start past leading silence without clipping soft onsets.
+
+    Whisper occasionally places the first word after a pause up to ~0.5s early into
+    silence. Only activates when a word spans > 0.25s and its leading bins sit below
+    an adaptive energy threshold; retains a 0.03s cushion for unvoiced consonants.
+    """
+    if not rms or bin_sec <= 0.0 or (t_end - t_start) <= 0.25:
+        return t_start
+
+    b_start = max(0, int(t_start / bin_sec))
+    b_end = min(len(rms), int(math.ceil(t_end / bin_sec)))
+    if b_end <= b_start:
+        return t_start
+
+    word_slice = rms[b_start:b_end]
+    word_peak = max(word_slice)
+    if word_peak <= 0.0:
+        return t_start
+
+    speech_threshold = max(noise_floor * 3.0, word_peak * 0.15)
+    if word_peak <= speech_threshold:
+        return t_start
+
+    onset_idx: int | None = None
+    for idx in range(b_start, b_end):
+        if rms[idx] >= speech_threshold:
+            onset_idx = idx
+            break
+
+    if onset_idx is None or onset_idx == b_start:
+        return t_start
+
+    cushion = 0.03
+    refined = onset_idx * bin_sec - cushion
+    max_start = t_end - 0.08
+    if refined <= t_start:
+        return t_start
+    return min(refined, max_start) if max_start > t_start else t_start
 
 
 def load_wav_rms(wav_path: Path, win_ms: int = 20) -> tuple[list[float], float, float]:
@@ -19,6 +81,8 @@ def load_wav_rms(wav_path: Path, win_ms: int = 20) -> tuple[list[float], float, 
     Returns:
         (rms_bins, bin_seconds, total_duration_seconds)
     """
+    if win_ms <= 0:
+        raise ValueError(f"rms_window_ms must be > 0 (got {win_ms}).")
     with wave.open(str(wav_path), "rb") as wf:
         sr = wf.getframerate()
         n_channels = wf.getnchannels()
@@ -58,17 +122,23 @@ def find_safe_tail_cut(
     *,
     min_pad: float = 0.28,
     max_pad: float = 0.55,
+    is_last: bool = False,
 ) -> float:
     """Find the quietest 40ms audio valley after a word so stop consonants never clip."""
     lo = t_word_end + min_pad
-    hi = min(t_word_end + max_pad, t_next_speech - 0.14)
-    if hi <= lo:
-        return min(t_word_end + 0.22, t_next_speech - 0.08)
+    if is_last:
+        hi = min(t_word_end + max_pad, t_next_speech)
+        if hi <= lo:
+            return min(t_word_end + 0.22, max(t_word_end, t_next_speech))
+    else:
+        hi = min(t_word_end + max_pad, t_next_speech - 0.14)
+        if hi <= lo:
+            return min(t_word_end + 0.22, t_next_speech - 0.08)
 
     b_lo = max(0, int(lo / bin_sec))
     b_hi = min(len(rms) - 2, int(hi / bin_sec))
     if b_hi <= b_lo:
-        return lo
+        return min(lo, t_next_speech) if is_last else lo
 
     best_idx = b_lo
     best_val = 0.5 * (rms[b_lo] + rms[b_lo + 1])
@@ -90,8 +160,19 @@ def find_safe_head_cut(
     first_clip_lead: float = 0.06,
     min_lead: float = 0.12,
     max_lead: float = 0.22,
+    t_word_end: float | None = None,
 ) -> float:
     """Find a clean head cut before speech (instant Frame-0 start on clip 0)."""
+    if t_word_end is not None:
+        noise_floor = _estimate_noise_floor(rms)
+        t_word_start = _refine_word_onset(
+            t_word_start,
+            t_word_end,
+            rms,
+            bin_sec,
+            noise_floor=noise_floor,
+        )
+
     if is_first:
         return max(0.0, t_word_start - first_clip_lead)
 
@@ -133,6 +214,37 @@ def fmt_ass_time(sec: float) -> str:
                 m = 0
                 h += 1
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def _parse_ass_time(ts: str) -> float:
+    """Parse ASS timestamp `H:MM:SS.cc` into seconds."""
+    parts = ts.strip().split(":")
+    if len(parts) != 3:
+        raise ValueError(f"Invalid ASS timestamp: {ts!r}")
+    return int(parts[0]) * 3600.0 + int(parts[1]) * 60.0 + float(parts[2])
+
+
+def adjust_ass_speed(ass_text: str, speed: float) -> str:
+    """Rescale ASS `Dialogue:` timestamps by dividing by `speed` to match sped-up video."""
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError(f"Speed must be a finite positive number (got {speed!r}).")
+    if abs(speed - 1.0) <= 1e-6:
+        return ass_text
+
+    out_lines: list[str] = []
+    for line in ass_text.splitlines():
+        if line.startswith("Dialogue:"):
+            prefix, rest = line.split(":", 1)
+            fields = rest.split(",", 9)
+            if len(fields) == 10:
+                start_s = _parse_ass_time(fields[1]) / speed
+                end_s = max(start_s, _parse_ass_time(fields[2]) / speed)
+                fields[1] = fmt_ass_time(start_s)
+                fields[2] = fmt_ass_time(end_s)
+                out_lines.append(f"{prefix}:{','.join(fields)}")
+                continue
+        out_lines.append(line)
+    return "\n".join(out_lines) + ("\n" if ass_text.endswith("\n") else "")
 
 
 def normalize_words(
@@ -233,14 +345,15 @@ def build_ass_subtitles(
     outline_ass = hex_to_ass_color(theme.bg_dark, alpha=0)
     shadow_ass = hex_to_ass_color(theme.bg_deep, alpha=0x90)
 
+    safe_caption_font = re.sub(r"[,\r\n]+", " ", theme.caption_font).strip()
     if mode == "16x9":
         style = (
-            f"Style: Cap,{theme.caption_font},56,{primary_ass},{accent_ass},{outline_ass},{shadow_ass},"
+            f"Style: Cap,{safe_caption_font},56,{primary_ass},{accent_ass},{outline_ass},{shadow_ass},"
             "-1,0,0,0,100,100,1.5,0,1,4,2,2,120,120,44,1"
         )
     else:
         style = (
-            f"Style: Cap,{theme.caption_font},78,{primary_ass},{accent_ass},{outline_ass},{shadow_ass},"
+            f"Style: Cap,{safe_caption_font},78,{primary_ass},{accent_ass},{outline_ass},{shadow_ass},"
             "-1,0,0,0,100,100,1.5,0,1,6,3,2,70,70,420,1"
         )
 
@@ -266,11 +379,21 @@ def build_ass_subtitles(
         limit = phrases[pi + 1][0]["start"] if pi + 1 < len(phrases) else total_out
         for wi, w in enumerate(ph):
             es = w["start"]
-            ee = ph[wi + 1]["start"] if wi + 1 < len(ph) else min(w["end"] + 0.28, limit)
+            next_start = ph[wi + 1]["start"] if wi + 1 < len(ph) else limit
+            ee = next_start if wi + 1 < len(ph) else min(w["end"] + 0.28, limit)
             ee = max(es + 0.05, ee)
+            if next_start > es:
+                ee = min(ee, next_start)
             parts: list[str] = []
             for j, pw in enumerate(ph):
-                txt = pw["word"].upper().replace("{", "").replace("}", "")
+                txt = (
+                    re.sub(r"[\r\n]+", " ", pw["word"])
+                    .replace("\\", "")
+                    .replace("{", "")
+                    .replace("}", "")
+                    .strip()
+                    .upper()
+                )
                 if j == wi:
                     parts.append(f"{{\\c{accent_ass}&}}{txt}{{\\c{primary_ass}&}}")
                 else:
@@ -368,6 +491,8 @@ def create_edit_plan(
     cfg = config or StudioConfig()
     ed: EditSettings = cfg.edit
     fps = ed.fps
+    if fps <= 0:
+        raise ValueError(f"fps must be > 0 (got {fps}).")
     resolved_gap = max_gap if max_gap is not None else (ed.max_gap_16x9 if mode == "16x9" else ed.max_gap_9x16)
     drop_set = drop_segs or set()
 
@@ -386,6 +511,17 @@ def create_edit_plan(
 
     if not word_stream:
         raise ValueError("No words remain after applying --drop filters.")
+
+    # Refine Whisper word starts past leading silence before pause-gap chunking
+    noise_floor = _estimate_noise_floor(rms)
+    for w in word_stream:
+        w["start"] = _refine_word_onset(
+            w["start"],
+            w["end"],
+            rms,
+            bin_sec,
+            noise_floor=noise_floor,
+        )
 
     chunks: list[list[dict[str, Any]]] = [[word_stream[0]]]
     for w in word_stream[1:]:
@@ -415,6 +551,7 @@ def create_edit_plan(
             first_clip_lead=ed.first_clip_lead,
             min_lead=ed.min_head_lead,
             max_lead=ed.max_head_lead,
+            t_word_end=first_w["end"],
         )
         tail_sec = find_safe_tail_cut(
             last_w["end"],
@@ -423,11 +560,12 @@ def create_edit_plan(
             bin_sec,
             min_pad=ed.min_tail_pad,
             max_pad=ed.max_tail_pad,
+            is_last=(ci == len(chunks) - 1),
         )
 
         fs = max(0, int(round(head_sec * fps)))
         fe = min(max_frame, int(round(tail_sec * fps)))
-        if clips and fs < clips[-1]["fe"] and abs(fs - clips[-1]["fe"]) < int(fps / 2):
+        if clips and fs < clips[-1]["fe"]:
             fs = clips[-1]["fe"]
         if fe <= fs:
             continue
@@ -440,11 +578,13 @@ def create_edit_plan(
             we = (w["end"] - fs / fps) + out_start
             if we - ws > 1.2:
                 ws = max(out_start, we - 0.45)
+            c_ws = min(out_end, max(out_start, ws))
+            c_we = min(out_end, max(c_ws, we))
             out_words.append(
                 {
                     "word": w["word"],
-                    "start": round(max(out_start, ws), 3),
-                    "end": round(min(out_end, max(ws + 0.05, we)), 3),
+                    "start": round(c_ws, 3),
+                    "end": round(c_we, 3),
                     "raw_seg": w["raw_seg"],
                 }
             )
@@ -461,6 +601,9 @@ def create_edit_plan(
             }
         )
         cursor += fe - fs
+
+    if not clips:
+        raise ValueError("Edit plan produced 0 clips.")
 
     total_out = cursor / fps
     seg_map: dict[str, dict[str, float]] = {}
@@ -492,6 +635,31 @@ def create_edit_plan(
     return plan, ass_text
 
 
+def load_edit_plan(work: Path, mode: str) -> dict[str, Any]:
+    """Load `edit_plan_<mode>.json`, falling back to legacy `edit_plan.json` only if mode matches."""
+    mode_plan = work / f"edit_plan_{mode}.json"
+    legacy_plan = work / "edit_plan.json"
+    if mode_plan.is_file():
+        plan = json.loads(mode_plan.read_text(encoding="utf-8"))
+        plan_mode = plan.get("mode")
+        if plan_mode is not None and plan_mode != mode:
+            raise ValueError(
+                f"Edit plan {mode_plan} has mode={plan_mode!r}, expected {mode!r}."
+            )
+        return plan
+    if legacy_plan.is_file():
+        plan = json.loads(legacy_plan.read_text(encoding="utf-8"))
+        if plan.get("mode") != mode:
+            raise ValueError(
+                f"Legacy {legacy_plan} has mode={plan.get('mode')!r}, expected {mode!r}. "
+                f"Run `video-studio plan --mode {mode}` first."
+            )
+        return plan
+    raise FileNotFoundError(
+        f"Missing edit plan: {mode_plan}. Run `video-studio plan --mode {mode}` first."
+    )
+
+
 def run_build_edit_plan(
     slug: str,
     *,
@@ -500,8 +668,8 @@ def run_build_edit_plan(
     max_gap: float | None = None,
     config: StudioConfig,
 ) -> tuple[Path, Path, dict[str, Any]]:
-    """Read transcript + 16kHz WAV for `slug` and write `edit_plan.json` + `captions_<mode>.ass`."""
-    work = config.work_dir / slug
+    """Read transcript + 16kHz WAV for `slug` and write `edit_plan_<mode>.json` + `captions_<mode>.ass`."""
+    work = resolve_slug_dir(config.work_dir, slug)
     transcript_path = work / "transcript.json"
     wav_path = work / "audio_16k.wav"
     if not transcript_path.is_file():
@@ -525,7 +693,7 @@ def run_build_edit_plan(
     )
 
     ass_path = work / f"captions_{mode}.ass"
-    plan_path = work / "edit_plan.json"
+    plan_path = work / f"edit_plan_{mode}.json"
     ass_path.write_text(ass_text, encoding="utf-8")
     plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
     return plan_path, ass_path, plan

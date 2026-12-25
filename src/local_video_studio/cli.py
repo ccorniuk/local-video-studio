@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Sequence
 
 from local_video_studio import __version__
 from local_video_studio.cleanup import clean_project
-from local_video_studio.config import StudioConfig
+from local_video_studio.config import StudioConfig, resolve_slug_dir
 from local_video_studio.cover import make_cover
-from local_video_studio.edit_plan import build_youtube_chapters, run_build_edit_plan
+from local_video_studio.edit_plan import (
+    build_youtube_chapters,
+    load_edit_plan,
+    run_build_edit_plan,
+)
 from local_video_studio.ffmpeg_ops import render_from_edit_plan, run_qc
 from local_video_studio.transcribe import transcribe_video
 
@@ -60,6 +65,7 @@ def build_parser() -> argparse.ArgumentParser:
     # chapters
     p_ch = sub.add_parser("chapters", help="Map raw segment markers to post-cut YouTube MM:SS chapters.txt.")
     p_ch.add_argument("--slug", required=True, help="Project slug.")
+    p_ch.add_argument("--mode", choices=("16x9", "9x16"), default="16x9", help="Edit plan mode.")
     p_ch.add_argument(
         "--markers",
         required=True,
@@ -126,7 +132,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         config = StudioConfig.load(config_path=args.config)
-    except ValueError as exc:
+    except (ValueError, FileNotFoundError) as exc:
         print(f"video-studio: error: {exc}", file=sys.stderr)
         return 2
 
@@ -170,10 +176,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "chapters":
-            plan_path = config.work_dir / args.slug / "edit_plan.json"
-            if not plan_path.is_file():
-                raise FileNotFoundError(f"Missing edit plan: {plan_path}. Run `video-studio plan` first.")
-            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            work = resolve_slug_dir(config.work_dir, args.slug)
+            plan = load_edit_plan(work, args.mode)
             specs: list[tuple[int, str]] = []
             for part in args.markers.split(","):
                 cleaned = part.strip()
@@ -186,7 +190,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not specs:
                 raise ValueError("Provide at least one `seg_index:Label` chapter marker.")
             ch_text = build_youtube_chapters(plan, specs)
-            out_path = args.output or (config.deliverables_dir / args.slug / "chapters.txt")
+            out_path = args.output or (resolve_slug_dir(config.deliverables_dir, args.slug) / "chapters.txt")
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(ch_text, encoding="utf-8")
             print(ch_text.rstrip())
@@ -264,9 +268,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print("Preserved deliverables:")
                 for name, mb in summary.preserved_deliverables:
                     print(f"  - {name} ({mb:.2f} MB)")
+            if summary.failed_removals:
+                print(
+                    f"video-studio: error: cleanup incomplete ({summary.remaining_mb:.2f} MB remaining):",
+                    file=sys.stderr,
+                )
+                for err in summary.failed_removals:
+                    print(f"  - {err}", file=sys.stderr)
+                return 1
             return 0
 
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+    except (FileNotFoundError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f"video-studio: error: {exc}", file=sys.stderr)
         return 1
 

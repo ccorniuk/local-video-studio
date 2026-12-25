@@ -3,29 +3,23 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
-import sys
 import time
 import wave
 from pathlib import Path
 from typing import Any
 
-from local_video_studio.config import StudioConfig
+from local_video_studio.config import (
+    StudioConfig,
+    register_windows_nvidia_dlls,
+    resolve_slug_dir,
+)
 
 
 def _register_windows_nvidia_dlls() -> None:
-    """Ensure pip-installed NVIDIA CUDA DLLs inside a virtualenv are discoverable on Windows."""
-    if sys.platform != "win32" or not hasattr(os, "add_dll_directory"):
-        return
-    venv_site = Path(sys.executable).resolve().parent.parent / "Lib" / "site-packages" / "nvidia"
-    if not venv_site.is_dir():
-        return
-    for root, _, files in os.walk(venv_site):
-        if any(f.lower().endswith(".dll") for f in files):
-            os.add_dll_directory(root)
-            os.environ["PATH"] = root + os.pathsep + os.environ.get("PATH", "")
+    """Ensure pip-installed NVIDIA CUDA DLLs are discoverable on Windows."""
+    register_windows_nvidia_dlls()
 
 
 def transcribe_video(
@@ -52,7 +46,7 @@ def transcribe_video(
             "Transcription requires optional extras. Install with: pip install 'local-video-studio[transcribe]'"
         ) from exc
 
-    work = config.work_dir / slug
+    work = resolve_slug_dir(config.work_dir, slug)
     work.mkdir(parents=True, exist_ok=True)
     wav_path = work / "audio_16k.wav"
     json_path = work / "transcript.json"
@@ -65,6 +59,10 @@ def transcribe_video(
             "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
             str(wav_path), "-loglevel", "error",
         ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
 

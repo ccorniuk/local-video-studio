@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -10,7 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from local_video_studio.config import AudioSettings, StudioConfig
+from local_video_studio.config import AudioSettings, StudioConfig, resolve_slug_dir
+from local_video_studio.edit_plan import adjust_ass_speed, load_edit_plan
 
 HLG_TONEMAP_FILTER = (
     "zscale=t=linear:npl=100,format=gbrpf32le,"
@@ -80,6 +82,8 @@ def build_balanced_sum_expr(terms: list[str]) -> str:
 
 def build_select_expressions(clips: list[dict[str, Any]], fps: int = 30) -> tuple[str, str]:
     """Build exact integer half-open video `select` and audio `aselect` expressions."""
+    if fps <= 0:
+        raise ValueError(f"fps must be > 0 (got {fps}).")
     v_terms = [f"gte(n,{int(c['fs'])})*lt(n,{int(c['fe'])})" for c in clips]
     a_terms = [f"gte(t,{int(c['fs'])}/{fps})*lt(t,{int(c['fe'])}/{fps})" for c in clips]
     return build_balanced_sum_expr(v_terms), build_balanced_sum_expr(a_terms)
@@ -88,9 +92,25 @@ def build_select_expressions(clips: list[dict[str, Any]], fps: int = 30) -> tupl
 def escape_ffmpeg_filter_path(path: Path) -> str:
     """Escape a file path for FFmpeg `ass='...'` filter syntax (Windows & POSIX safe)."""
     posix = path.resolve().as_posix()
-    # Escape colon in Windows drive letters (`C:/...` -> `C\:/...`) and single quotes
-    posix = posix.replace(":", r"\:").replace("'", r"\'")
+    posix = posix.replace("\\", r"\\").replace(":", r"\:").replace("'", r"'\\\''")
     return posix
+
+
+def _build_atempo_chain(speed: float) -> list[str]:
+    """Build a chain of FFmpeg `atempo` filters supporting arbitrary positive speed multipliers."""
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError(f"Speed must be a finite positive number (got {speed!r}).")
+    filters: list[str] = []
+    remaining = speed
+    while remaining > 2.0:
+        filters.append("atempo=2.0")
+        remaining /= 2.0
+    while remaining < 0.5:
+        filters.append("atempo=0.5")
+        remaining /= 0.5
+    if abs(remaining - 1.0) > 1e-6 or not filters:
+        filters.append(f"atempo={remaining:.4f}")
+    return filters
 
 
 def build_linear_loudnorm_filter(loudness: LoudnessInfo, audio: AudioSettings) -> str:
@@ -137,7 +157,9 @@ def probe_video(video_path: Path) -> ProbeInfo:
         "-of", "json",
         str(video_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True
+    )
     payload = json.loads(proc.stdout)
 
     fmt_dur = float(payload.get("format", {}).get("duration") or 0.0)
@@ -177,7 +199,9 @@ def measure_loudness_lufs(media_path: Path, audio: AudioSettings | None = None) 
         "-f", "null",
         "-",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
+    )
     stderr = proc.stderr or ""
     start = stderr.rfind("{")
     end = stderr.rfind("}")
@@ -185,14 +209,22 @@ def measure_loudness_lufs(media_path: Path, audio: AudioSettings | None = None) 
         return None
     try:
         data = json.loads(stderr[start : end + 1])
-        return LoudnessInfo(
-            input_i=float(data["input_i"]),
-            input_tp=float(data["input_tp"]),
-            input_lra=float(data["input_lra"]),
-            input_thresh=float(data["input_thresh"]),
-        )
-    except (ValueError, KeyError, json.JSONDecodeError):
+        input_i = float(data["input_i"])
+        input_tp = float(data["input_tp"])
+        input_lra = float(data["input_lra"])
+        input_thresh = float(data["input_thresh"])
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError):
         return None
+    if not all(math.isfinite(v) for v in (input_i, input_tp, input_lra, input_thresh)):
+        return None
+    if not (-99.0 <= input_i <= 0.0):
+        return None
+    return LoudnessInfo(
+        input_i=input_i,
+        input_tp=input_tp,
+        input_lra=input_lra,
+        input_thresh=input_thresh,
+    )
 
 
 def detect_freeze_frames(video_path: Path, *, noise_db: str = "-60dB", min_duration: float = 1.0) -> list[tuple[float, float]]:
@@ -206,7 +238,9 @@ def detect_freeze_frames(video_path: Path, *, noise_db: str = "-60dB", min_durat
         "-f", "null",
         "-",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
+    )
     stderr = proc.stderr or ""
     starts = [float(m.group(1)) for m in _FREEZE_START_RE.finditer(stderr)]
     durs = [float(m.group(1)) for m in _FREEZE_DUR_RE.finditer(stderr)]
@@ -222,7 +256,14 @@ def has_nvenc_encoder() -> bool:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return False
-    proc = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        [ffmpeg, "-hide_banner", "-encoders"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     return "h264_nvenc" in (proc.stdout or "")
 
 
@@ -302,8 +343,11 @@ def build_render_filter_complex(
     punch_in_scale: float = 1.08,
 ) -> str:
     """Construct the complete deterministic FFmpeg filter_complex graph."""
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError(f"Speed must be a finite positive number (got {speed!r}).")
     v_sel, a_sel = build_select_expressions(clips, fps=fps)
     target_w, target_h = (1920, 1080) if mode == "16x9" else (1080, 1920)
+    exact_dur = (sum(int(c["fe"]) - int(c["fs"]) for c in clips) / float(fps)) / float(speed)
 
     v_pre = [
         f"fps={fps}",
@@ -318,7 +362,7 @@ def build_render_filter_complex(
         f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase,"
         f"crop={target_w}:{target_h}"
     )
-    if speed != 1.0:
+    if abs(speed - 1.0) > 1e-6:
         v_pre.append(f"setpts=PTS/{speed:.4f}")
 
     v_post: list[str] = []
@@ -326,25 +370,32 @@ def build_render_filter_complex(
         v_post.append(f"ass='{escape_ffmpeg_filter_path(ass_path)}'")
     v_post.append("format=yuv420p")
 
-    if punch_in_windows:
-        punch_graph = build_punch_in_filter(
+    punch_graph = (
+        build_punch_in_filter(
             punch_in_windows,
             width=target_w,
             height=target_h,
             scale=punch_in_scale,
         )
+        if punch_in_windows
+        else ""
+    )
+    if punch_graph:
         v_chain = f"[0:v]{','.join(v_pre)},{punch_graph},{','.join(v_post)}[vout]"
     else:
         v_chain = f"[0:v]{','.join(v_pre + v_post)}[vout]"
 
     a_steps = [
+        "asetnsamples=n=160:p=0",
         f"aselect='{a_sel}'",
         "asetpts=N/SR/TB",
     ]
-    if speed != 1.0:
-        a_steps.append(f"atempo={speed:.4f}")
+    if abs(speed - 1.0) > 1e-6:
+        a_steps.extend(_build_atempo_chain(speed))
     if loudnorm_filter:
         a_steps.append(loudnorm_filter)
+    a_steps.append(f"atrim=0:{exact_dur:.6f}")
+    a_steps.append("asetpts=PTS-STARTPTS")
 
     return f"{v_chain};[0:a]{','.join(a_steps)}[aout]"
 
@@ -360,13 +411,15 @@ def render_from_edit_plan(
     config: StudioConfig,
 ) -> Path:
     """Execute deterministic cut, HDR tone-map, captions, and optional linear LUFS boost."""
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError(f"Speed must be a finite positive number (got {speed!r}).")
     ffmpeg = _require_tool("ffmpeg")
-    work = config.work_dir / slug
-    plan_path = work / "edit_plan.json"
-    if not plan_path.is_file():
-        raise FileNotFoundError(f"Missing edit plan: {plan_path}. Run `video-studio plan` first.")
+    work = resolve_slug_dir(config.work_dir, slug)
+    plan = load_edit_plan(work, mode)
+    clips = plan.get("clips") or []
+    if not clips:
+        raise ValueError("Edit plan produced 0 clips.")
 
-    plan = json.loads(plan_path.read_text(encoding="utf-8"))
     raw_input = Path(plan["input"])
     if not raw_input.is_file():
         raise FileNotFoundError(f"Source video not found: {raw_input}")
@@ -375,6 +428,13 @@ def render_from_edit_plan(
     ass_path = (work / f"captions_{mode}.ass") if burn_captions else None
     if ass_path is not None and not ass_path.is_file():
         ass_path = None
+    if ass_path is not None and abs(speed - 1.0) > 1e-6:
+        speed_ass_path = work / f"captions_{mode}_speed.ass"
+        speed_ass_path.write_text(
+            adjust_ass_speed(ass_path.read_text(encoding="utf-8"), speed),
+            encoding="utf-8",
+        )
+        ass_path = speed_ass_path
 
     # Measure raw loudness and apply linear boost ONLY if quieter than threshold (zero voice DSP)
     loudness = measure_loudness_lufs(raw_input, config.audio)
@@ -385,7 +445,7 @@ def render_from_edit_plan(
     punch_windows = parse_punch_in_windows(punch_ins) if punch_ins.strip() else None
 
     fc_text = build_render_filter_complex(
-        plan["clips"],
+        clips,
         mode=mode,
         fps=int(plan.get("fps", config.edit.fps)),
         is_hlg_hdr=probe.is_hlg_hdr,
@@ -398,7 +458,7 @@ def render_from_edit_plan(
     fc_file = work / f"filter_complex_{mode}.txt"
     fc_file.write_text(fc_text, encoding="utf-8")
 
-    out_dir = config.deliverables_dir / slug
+    out_dir = resolve_slug_dir(config.deliverables_dir, slug)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_mp4 = out_dir / f"{slug}_{mode}.mp4"
 
@@ -426,10 +486,19 @@ def render_from_edit_plan(
         "-movflags", "+faststart",
         str(out_mp4),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0 and "-/filter_complex" in (proc.stderr or ""):
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
+    )
+    if proc.returncode != 0 and "/filter_complex" in (proc.stderr or ""):
         cmd[cmd.index("-/filter_complex")] = "-filter_complex_script"
-        subprocess.run(cmd, check=True)
+        fb_proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
+        )
+        if fb_proc.returncode != 0:
+            raise RuntimeError(
+                f"FFmpeg render failed with -filter_complex_script fallback "
+                f"(exit {fb_proc.returncode}):\n{fb_proc.stderr}"
+            )
     elif proc.returncode != 0:
         raise RuntimeError(f"FFmpeg render failed (exit {proc.returncode}):\n{proc.stderr}")
 
